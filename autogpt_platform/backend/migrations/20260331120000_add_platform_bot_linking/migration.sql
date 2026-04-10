@@ -43,6 +43,9 @@ CREATE UNIQUE INDEX "PlatformLink_platform_platformServerId_key" ON "PlatformLin
 CREATE INDEX "PlatformLink_userId_idx" ON "PlatformLink"("userId");
 
 -- CreateIndex
+CREATE INDEX "PlatformLink_platform_ownerPlatformUserId_idx" ON "PlatformLink"("platform", "ownerPlatformUserId");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "PlatformLinkToken_token_key" ON "PlatformLinkToken"("token");
 
 -- CreateIndex

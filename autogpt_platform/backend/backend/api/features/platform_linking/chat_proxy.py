@@ -17,7 +17,7 @@ import asyncio
 import logging
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException, Security
 from fastapi.responses import StreamingResponse
 from prisma.models import PlatformLink
 
@@ -73,7 +73,7 @@ async def _resolve_owner(
 )
 async def bot_create_session(
     request: BotChatRequest,
-    x_bot_api_key: str | None = Depends(get_bot_api_key),
+    x_bot_api_key: str | None = Security(get_bot_api_key),
 ) -> BotChatSessionResponse:
     """
     Creates a new CoPilot session on behalf of a platform user in a linked server.
@@ -106,7 +106,7 @@ async def bot_create_session(
 )
 async def bot_chat_stream(
     request: BotChatRequest,
-    x_bot_api_key: str | None = Depends(get_bot_api_key),
+    x_bot_api_key: str | None = Security(get_bot_api_key),
 ):
     """
     Send a message to CoPilot on behalf of a platform user in a linked server,
@@ -146,16 +146,6 @@ async def bot_chat_stream(
         turn_id=turn_id,
     )
 
-    subscribe_from_id = "0-0"
-
-    await enqueue_copilot_turn(
-        session_id=session_id,
-        user_id=owner_user_id,
-        message=request.message,
-        turn_id=turn_id,
-        is_user_message=True,
-    )
-
     logger.info(
         "Bot chat: %s server %s, user %s, session %s, turn %s (owner ...%s)",
         request.platform.value,
@@ -172,7 +162,7 @@ async def bot_chat_stream(
             subscriber_queue = await stream_registry.subscribe_to_session(
                 session_id=session_id,
                 user_id=owner_user_id,
-                last_message_id=subscribe_from_id,
+                last_message_id="0-0",
             )
 
             if subscriber_queue is None:
@@ -180,11 +170,18 @@ async def bot_chat_stream(
                 yield "data: [DONE]\n\n"
                 return
 
+            # Enqueue after subscribing so no events are missed
+            await enqueue_copilot_turn(
+                session_id=session_id,
+                user_id=owner_user_id,
+                message=request.message,
+                turn_id=turn_id,
+                is_user_message=True,
+            )
+
             while True:
                 try:
-                    chunk = await asyncio.wait_for(
-                        subscriber_queue.get(), timeout=30.0
-                    )
+                    chunk = await asyncio.wait_for(subscriber_queue.get(), timeout=30.0)
 
                     yield chunk if isinstance(chunk, str) else chunk.to_sse()
 
@@ -197,9 +194,7 @@ async def bot_chat_stream(
                     yield ": keepalive\n\n"
 
         except Exception:
-            logger.exception(
-                "Bot chat stream error for session %s", session_id
-            )
+            logger.exception("Bot chat stream error for session %s", session_id)
             yield 'data: {"type": "error", "content": "Stream error"}\n\n'
             yield "data: [DONE]\n\n"
         finally:
@@ -215,6 +210,7 @@ async def bot_chat_stream(
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
             "X-Session-Id": session_id,
         },
     )

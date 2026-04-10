@@ -1338,6 +1338,7 @@ model PlatformLink {
 
   @@unique([platform, platformServerId])
   @@index([userId])
+  @@index([platform, ownerPlatformUserId])
 }
 
 // One-time tokens for the server linking flow.

@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 from autogpt_libs import auth
-from fastapi import APIRouter, Depends, HTTPException, Path, Security
+from fastapi import APIRouter, HTTPException, Path, Security
 from prisma.models import PlatformLink, PlatformLinkToken
 
 from .auth import check_bot_api_key, get_bot_api_key
@@ -61,7 +61,7 @@ TokenPath = Annotated[
 )
 async def create_link_token(
     request: CreateLinkTokenRequest,
-    x_bot_api_key: str | None = Depends(get_bot_api_key),
+    x_bot_api_key: str | None = Security(get_bot_api_key),
 ) -> LinkTokenResponse:
     """
     Called by the bot when it receives a message from an unlinked server.
@@ -119,9 +119,7 @@ async def create_link_token(
         expires_at.isoformat(),
     )
 
-    link_base_url = os.getenv(
-        "PLATFORM_LINK_BASE_URL", "https://platform.agpt.co/link"
-    )
+    link_base_url = os.getenv("PLATFORM_LINK_BASE_URL", "https://platform.agpt.co/link")
 
     # Include platform in URL so the frontend can show the right copy
     # without needing a separate API call.
@@ -139,7 +137,7 @@ async def create_link_token(
 )
 async def get_link_token_status(
     token: TokenPath,
-    x_bot_api_key: str | None = Depends(get_bot_api_key),
+    x_bot_api_key: str | None = Security(get_bot_api_key),
 ) -> LinkTokenStatusResponse:
     """Called by the bot to check if a user has completed server linking."""
     check_bot_api_key(x_bot_api_key)
@@ -150,7 +148,16 @@ async def get_link_token_status(
         raise HTTPException(status_code=404, detail="Token not found.")
 
     if link_token.usedAt is not None:
-        return LinkTokenStatusResponse(status="linked")
+        # Only report "linked" if the PlatformLink actually exists; a
+        # superseded token (invalidated by create_link_token) has usedAt set
+        # but no corresponding link.
+        actual_link = await PlatformLink.prisma().find_first(
+            where={
+                "platform": link_token.platform,
+                "platformServerId": link_token.platformServerId,
+            }
+        )
+        return LinkTokenStatusResponse(status="linked" if actual_link else "expired")
 
     if link_token.expiresAt.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
         return LinkTokenStatusResponse(status="expired")
@@ -190,7 +197,7 @@ async def get_link_token_info(token: TokenPath) -> LinkTokenInfoResponse:
 )
 async def resolve_platform_server(
     request: ResolveRequest,
-    x_bot_api_key: str | None = Depends(get_bot_api_key),
+    x_bot_api_key: str | None = Security(get_bot_api_key),
 ) -> ResolveResponse:
     """
     Called by the bot on every incoming message to check whether the server
@@ -246,10 +253,12 @@ async def confirm_link_token(
     if link_token.expiresAt.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="This link has expired.")
 
-    # Atomically mark token as used (only if still unused — prevents double-click)
+    # Atomically mark token as used (only if still unused and not expired —
+    # prevents double-click and TOCTOU between the expiry check above and now)
+    now = datetime.now(timezone.utc)
     updated = await PlatformLinkToken.prisma().update_many(
-        where={"token": token, "usedAt": None},
-        data={"usedAt": datetime.now(timezone.utc)},
+        where={"token": token, "usedAt": None, "expiresAt": {"gt": now}},
+        data={"usedAt": now},
     )
 
     if updated == 0:
@@ -289,11 +298,11 @@ async def confirm_link_token(
         raise
 
     logger.info(
-        "Linked %s server %s to user ...%s (owner: %s)",
+        "Linked %s server %s to user ...%s (owner: ...%s)",
         link_token.platform,
         link_token.platformServerId,
         user_id[-8:],
-        link_token.platformUserId,
+        link_token.platformUserId[-8:],
     )
 
     return ConfirmLinkResponse(
